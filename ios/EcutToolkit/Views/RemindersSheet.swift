@@ -5,10 +5,14 @@ struct RemindersSheet: View {
     @Environment(EcutViewModel.self) private var viewModel
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
-    @Query(sort: \CourseReminderEntity.triggerAtMillis) private var reminders: [CourseReminderEntity]
+    @Query(sort: \CourseReminderEntity.triggerAtMillis) private var allReminders: [CourseReminderEntity]
 
     @State private var showAdd = false
     @State private var editingItem: CourseReminderEntity?
+
+    private var reminders: [CourseReminderEntity] {
+        allReminders.filter { $0.deletedAtMillis == nil }
+    }
 
     var body: some View {
         NavigationStack {
@@ -43,6 +47,7 @@ struct RemindersSheet: View {
                             HStack(alignment: .top, spacing: 12) {
                                 Button {
                                     item.isDone.toggle()
+                                    item.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
                                     if item.isDone {
                                         NotificationScheduler.cancelReminder(item)
                                     } else {
@@ -96,9 +101,13 @@ struct RemindersSheet: View {
                             .padding(.vertical, 3)
                         }
                         .onDelete { idxSet in
-                            for idx in idxSet {
-                                NotificationScheduler.cancelReminder(reminders[idx])
-                                modelContext.delete(reminders[idx])
+                            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                            let visible = reminders
+                            for idx in idxSet where visible.indices.contains(idx) {
+                                let target = visible[idx]
+                                target.deletedAtMillis = nowMs
+                                target.updatedAtMillis = nowMs
+                                NotificationScheduler.cancelReminder(target)
                             }
                             try? modelContext.save()
                         }
@@ -185,7 +194,7 @@ struct ReminderEditorSheet: View {
     private var courseSuggestions: [String] {
         var seen = Set<String>()
         return allCourses
-            .filter { $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
+            .filter { $0.deletedAtMillis == nil && $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
             .map(\.cleanName)
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
@@ -243,8 +252,10 @@ struct ReminderEditorSheet: View {
                 if let editingReminder {
                     Section {
                         Button("删除此提醒事项", role: .destructive) {
+                            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                            editingReminder.deletedAtMillis = nowMs
+                            editingReminder.updatedAtMillis = nowMs
                             NotificationScheduler.cancelReminder(editingReminder)
-                            modelContext.delete(editingReminder)
                             try? modelContext.save()
                             dismiss()
                         }
@@ -285,6 +296,7 @@ struct ReminderEditorSheet: View {
                             }()
                             let triggerMs = Int64(normalizedDate.timeIntervalSince1970 * 1000)
 
+                            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                             if let rem = editingReminder {
                                 NotificationScheduler.cancelReminder(rem)
                                 rem.title = cleanTitle
@@ -292,6 +304,8 @@ struct ReminderEditorSheet: View {
                                 rem.note = cleanNote
                                 rem.triggerAtMillis = triggerMs
                                 rem.leadMinutes = leadMinutes
+                                rem.updatedAtMillis = nowMs
+                                rem.deletedAtMillis = nil
                                 try? modelContext.save()
                                 if !rem.isDone {
                                     NotificationScheduler.scheduleReminder(rem)

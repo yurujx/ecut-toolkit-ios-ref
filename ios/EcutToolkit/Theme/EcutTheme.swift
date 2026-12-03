@@ -110,27 +110,54 @@ enum EcutTheme {
 
     static func canonicalCourseKey(name: String, teacher: String) -> String {
         let baseName = ScheduleAndExportUtils.normalizeCourseNameForMatch(name)
-        let cleanTeacher = teacher
+        let trimmedTeacher = teacher
+            .precomposedStringWithCanonicalMapping
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return cleanTeacher.isEmpty ? baseName : "\(baseName)||\(cleanTeacher)"
+        let cleanTeacher = (trimmedTeacher.isEmpty || trimmedTeacher == "未知教师") ? "" : trimmedTeacher.lowercased()
+        return cleanTeacher.isEmpty ? baseName : "\(baseName)|\(cleanTeacher)"
     }
 
     static func loadCourseColorOverrides() -> [String: Int] {
-        (UserDefaults.standard.dictionary(forKey: colorOverridesDefaultsKey) as? [String: Int]) ?? [:]
+        guard let raw = UserDefaults.standard.dictionary(forKey: colorOverridesDefaultsKey) as? [String: Int] else {
+            return [:]
+        }
+        var migrated = [String: Int]()
+        var didMigrate = false
+        for (rawKey, idx) in raw where (0..<morandiCourseStyles.count).contains(idx) {
+            let nfcKey = rawKey.precomposedStringWithCanonicalMapping
+            let singlePipeKey: String
+            if nfcKey.contains("||") {
+                singlePipeKey = nfcKey.replacingOccurrences(of: "||", with: "|")
+                didMigrate = true
+            } else {
+                singlePipeKey = nfcKey
+                if singlePipeKey != rawKey { didMigrate = true }
+            }
+            if migrated[singlePipeKey] == nil || nfcKey != rawKey {
+                migrated[singlePipeKey] = idx
+            }
+        }
+        if didMigrate {
+            UserDefaults.standard.set(migrated, forKey: colorOverridesDefaultsKey)
+        }
+        return migrated
     }
 
     static func setCourseColorOverride(name: String, teacher: String, styleIndex: Int?) {
         var map = loadCourseColorOverrides()
         let key = canonicalCourseKey(name: name, teacher: teacher)
         let nameOnlyKey = ScheduleAndExportUtils.normalizeCourseNameForMatch(name)
+        let cleanTeacher = teacher.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyDoublePipeKey = cleanTeacher.isEmpty ? nameOnlyKey : "\(nameOnlyKey)||\(cleanTeacher.lowercased())"
         if let idx = styleIndex, (0..<morandiCourseStyles.count).contains(idx) {
             map[key] = idx
-            if key != nameOnlyKey && teacher.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            map.removeValue(forKey: legacyDoublePipeKey)
+            if key != nameOnlyKey && (cleanTeacher.isEmpty || cleanTeacher == "未知教师") {
                 map[nameOnlyKey] = idx
             }
         } else {
             map.removeValue(forKey: key)
+            map.removeValue(forKey: legacyDoublePipeKey)
             map.removeValue(forKey: nameOnlyKey)
         }
         UserDefaults.standard.set(map, forKey: colorOverridesDefaultsKey)
@@ -231,7 +258,7 @@ enum EcutTheme {
         for k in keys {
             if let pinned = overrides[k], (0..<total).contains(pinned) {
                 assignedIndices[k] = pinned
-            } else if let namePart = k.components(separatedBy: "||").first,
+            } else if let namePart = k.components(separatedBy: "|").first,
                       let namePinned = overrides[namePart],
                       (0..<total).contains(namePinned) {
                 assignedIndices[k] = namePinned

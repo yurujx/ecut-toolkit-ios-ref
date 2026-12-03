@@ -16,6 +16,9 @@ final class CourseEntity {
     var weekType: String // "all", "odd", "even"
     var originalWeeks: String
     var isManual: Bool
+    var syncId: String = ""
+    var updatedAtMillis: Int64 = 0
+    var deletedAtMillis: Int64? = nil
 
     init(
         year: Int,
@@ -28,7 +31,10 @@ final class CourseEntity {
         weeksCsv: String = "",
         weekType: String = "all",
         originalWeeks: String = "",
-        isManual: Bool = false
+        isManual: Bool = false,
+        syncId: String = UUID().uuidString.lowercased(),
+        updatedAtMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        deletedAtMillis: Int64? = nil
     ) {
         self.year = year
         self.term = term
@@ -41,6 +47,10 @@ final class CourseEntity {
         self.weekType = weekType
         self.originalWeeks = originalWeeks
         self.isManual = isManual
+        let cleanSync = syncId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.syncId = cleanSync.isEmpty ? UUID().uuidString.lowercased() : cleanSync.lowercased()
+        self.updatedAtMillis = updatedAtMillis > 0 ? updatedAtMillis : Int64(Date().timeIntervalSince1970 * 1000)
+        self.deletedAtMillis = deletedAtMillis
     }
 
     var sections: [Int] {
@@ -78,15 +88,21 @@ final class CourseReminderEntity {
     var leadMinutes: Int
     var isDone: Bool
     var createdAt: Int64
+    var syncId: String = ""
+    var updatedAtMillis: Int64 = 0
+    var deletedAtMillis: Int64? = nil
 
     init(
         courseName: String = "",
         title: String,
         note: String = "",
         triggerAtMillis: Int64,
-        leadMinutes: Int = 15,
+        leadMinutes: Int = 0,
         isDone: Bool = false,
-        createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        syncId: String = UUID().uuidString.lowercased(),
+        updatedAtMillis: Int64? = nil,
+        deletedAtMillis: Int64? = nil
     ) {
         self.courseName = courseName
         self.title = title
@@ -95,6 +111,30 @@ final class CourseReminderEntity {
         self.leadMinutes = leadMinutes
         self.isDone = isDone
         self.createdAt = createdAt
+        let cleanSync = syncId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.syncId = cleanSync.isEmpty ? UUID().uuidString.lowercased() : cleanSync.lowercased()
+        let fallbackMs = createdAt > 0 ? createdAt : Int64(Date().timeIntervalSince1970 * 1000)
+        if let updated = updatedAtMillis, updated > 0 {
+            self.updatedAtMillis = updated
+        } else {
+            self.updatedAtMillis = fallbackMs
+        }
+        self.deletedAtMillis = deletedAtMillis
+    }
+}
+
+enum DeviceIdentityStore {
+    private static let deviceIdDefaultsKey = "ecut_sync_device_id"
+
+    static var deviceId: String {
+        if let existing = UserDefaults.standard.string(forKey: deviceIdDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let fresh = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(fresh, forKey: deviceIdDefaultsKey)
+        return fresh
     }
 }
 

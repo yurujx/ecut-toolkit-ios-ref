@@ -167,8 +167,68 @@ final class EcutViewModel {
         startNetworkMonitoring()
     }
 
+    private var didRunSyncMetadataBackfill = false
+
     func attachModelContext(_ context: ModelContext) {
         self.modelContext = context
+        if !didRunSyncMetadataBackfill {
+            didRunSyncMetadataBackfill = true
+            _ = EcutTheme.loadCourseColorOverrides()
+            _ = DeviceIdentityStore.deviceId
+            backfillSyncMetadataAndPurgeExpiredTombstones(context: context)
+        }
+    }
+
+    private func backfillSyncMetadataAndPurgeExpiredTombstones(context: ModelContext) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expiryCutoff = nowMs - 60 * 86_400_000
+        var changed = false
+
+        if let courses = try? context.fetch(FetchDescriptor<CourseEntity>()) {
+            for c in courses {
+                if let deleted = c.deletedAtMillis, deleted < expiryCutoff {
+                    context.delete(c)
+                    changed = true
+                    continue
+                }
+                if c.syncId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    c.syncId = UUID().uuidString.lowercased()
+                    changed = true
+                }
+                if c.updatedAtMillis <= 0 {
+                    c.updatedAtMillis = nowMs
+                    changed = true
+                }
+            }
+        }
+
+        if let reminders = try? context.fetch(FetchDescriptor<CourseReminderEntity>()) {
+            for rem in reminders {
+                if let deleted = rem.deletedAtMillis, deleted < expiryCutoff {
+                    NotificationScheduler.cancelReminder(rem)
+                    context.delete(rem)
+                    changed = true
+                    continue
+                }
+                var remBackfilled = false
+                if rem.syncId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    rem.syncId = UUID().uuidString.lowercased()
+                    remBackfilled = true
+                    changed = true
+                }
+                if rem.updatedAtMillis <= 0 {
+                    rem.updatedAtMillis = rem.createdAt > 0 ? rem.createdAt : nowMs
+                    changed = true
+                }
+                if remBackfilled && !rem.isDone && rem.deletedAtMillis == nil {
+                    NotificationScheduler.scheduleReminder(rem)
+                }
+            }
+        }
+
+        if changed {
+            try? context.save()
+        }
     }
 
     // MARK: - Network Probing
@@ -364,15 +424,33 @@ final class EcutViewModel {
         targetYear: Int,
         targetTerm: Int,
         replaceExisting: Bool
-    ) -> Int {
-        guard let context = modelContext else { return 0 }
+    ) -> (added: Int, skipped: Int) {
+        guard let context = modelContext else { return (0, 0) }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let desc = FetchDescriptor<CourseEntity>(predicate: #Predicate { $0.year == targetYear && $0.term == targetTerm })
+        let existingAll = (try? context.fetch(desc)) ?? []
+
+        var existingKeys = Set<String>()
         if replaceExisting {
-            let desc = FetchDescriptor<CourseEntity>(predicate: #Predicate { $0.year == targetYear && $0.term == targetTerm })
-            if let oldCourses = try? context.fetch(desc) {
-                for old in oldCourses { context.delete(old) }
+            for old in existingAll {
+                if old.isManual {
+                    if old.deletedAtMillis == nil {
+                        old.deletedAtMillis = nowMs
+                        old.updatedAtMillis = nowMs
+                    }
+                } else {
+                    context.delete(old)
+                }
+            }
+        } else {
+            for old in existingAll where old.deletedAtMillis == nil {
+                existingKeys.insert(ScheduleAndExportUtils.courseDedupeKey(for: old))
             }
         }
+
         var maxWeekFound = totalWeeks
+        var added = 0
+        var skipped = 0
         for c in package.courses {
             let copy = CourseEntity(
                 year: targetYear,
@@ -385,12 +463,24 @@ final class EcutViewModel {
                 weeksCsv: c.weeksCsv,
                 weekType: c.weekType,
                 originalWeeks: c.originalWeeks,
-                isManual: c.isManual
+                isManual: c.isManual,
+                syncId: c.syncId,
+                updatedAtMillis: nowMs,
+                deletedAtMillis: nil
             )
+            if !replaceExisting {
+                let dKey = ScheduleAndExportUtils.courseDedupeKey(for: copy)
+                if existingKeys.contains(dKey) {
+                    skipped += 1
+                    continue
+                }
+                existingKeys.insert(dKey)
+            }
             if let mx = copy.weeks.max(), mx > maxWeekFound {
                 maxWeekFound = mx
             }
             context.insert(copy)
+            added += 1
         }
         if maxWeekFound > totalWeeks {
             updateTotalWeeks(min(maxWeekFound, 26))
@@ -400,7 +490,7 @@ final class EcutViewModel {
         }
         try? context.save()
         reschedulePreClassNotificationsIfNeeded()
-        return package.courses.count
+        return (added, skipped)
     }
 
     func handleIncomingFileURL(_ url: URL) {
@@ -441,8 +531,8 @@ final class EcutViewModel {
         }
     }
 
-    func importExternalICSEventsToTimetable(_ events: [ParsedICSEvent]) -> Int {
-        guard let context = modelContext else { return 0 }
+    func importExternalICSEventsToTimetable(_ events: [ParsedICSEvent]) -> (added: Int, skipped: Int) {
+        guard let context = modelContext else { return (0, 0) }
         let scanMaxWeeks = max(totalWeeks, 24)
         let courses = ScheduleAndExportUtils.convertICSEventsToCourses(
             events,
@@ -451,15 +541,41 @@ final class EcutViewModel {
             firstMondayStr: firstMondayDateStr,
             totalWeeks: scanMaxWeeks
         )
-        guard !courses.isEmpty else { return 0 }
-        let maxFoundWeek = courses.flatMap(\.weeks).max() ?? totalWeeks
-        if maxFoundWeek > totalWeeks {
-            updateTotalWeeks(min(maxFoundWeek, 26))
+        guard !courses.isEmpty else { return (0, 0) }
+
+        let yr = selectedYear
+        let tm = selectedTerm
+        let desc = FetchDescriptor<CourseEntity>(predicate: #Predicate { $0.year == yr && $0.term == tm })
+        var existingKeys = Set(
+            ((try? context.fetch(desc)) ?? [])
+                .filter { $0.deletedAtMillis == nil }
+                .map { ScheduleAndExportUtils.courseDedupeKey(for: $0) }
+        )
+
+        var added = 0
+        var skipped = 0
+        var maxFoundWeek = totalWeeks
+        for c in courses {
+            let dKey = ScheduleAndExportUtils.courseDedupeKey(for: c)
+            if existingKeys.contains(dKey) {
+                skipped += 1
+                continue
+            }
+            existingKeys.insert(dKey)
+            if let mx = c.weeks.max(), mx > maxFoundWeek {
+                maxFoundWeek = mx
+            }
+            context.insert(c)
+            added += 1
         }
-        for c in courses { context.insert(c) }
-        try? context.save()
-        reschedulePreClassNotificationsIfNeeded()
-        return courses.count
+        if added > 0 {
+            if maxFoundWeek > totalWeeks {
+                updateTotalWeeks(min(maxFoundWeek, 26))
+            }
+            try? context.save()
+            reschedulePreClassNotificationsIfNeeded()
+        }
+        return (added, skipped)
     }
 
     func togglePreClassNotify(_ enabled: Bool) {
@@ -495,8 +611,9 @@ final class EcutViewModel {
         let tm = selectedTerm
         let desc = FetchDescriptor<CourseEntity>(predicate: #Predicate { $0.year == yr && $0.term == tm })
         if let courses = try? context.fetch(desc) {
+            let active = courses.filter { $0.deletedAtMillis == nil }
             NotificationScheduler.rescheduleUpcomingClasses(
-                courses: courses,
+                courses: active,
                 firstMondayStr: firstMondayDateStr,
                 totalWeeks: totalWeeks,
                 leadMinutes: preClassLeadMinutes

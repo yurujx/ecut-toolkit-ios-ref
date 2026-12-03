@@ -40,11 +40,25 @@ enum NotificationScheduler {
         return nil
     }
 
+    static func reminderIdentifier(for reminder: CourseReminderEntity) -> String {
+        let key = reminder.syncId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return key.isEmpty ? "ecut_reminder_\(reminder.createdAt)" : "ecut_reminder_\(key)"
+    }
+
+    static func legacyReminderIdentifier(for reminder: CourseReminderEntity) -> String {
+        "ecut_reminder_\(reminder.createdAt)"
+    }
+
     static func scheduleReminder(_ reminder: CourseReminderEntity) {
         configureDelegate()
         let center = UNUserNotificationCenter.current()
-        let identifier = "ecut_reminder_\(reminder.createdAt)"
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        let identifier = reminderIdentifier(for: reminder)
+        let legacyId = legacyReminderIdentifier(for: reminder)
+        center.removePendingNotificationRequests(withIdentifiers: Array(Set([identifier, legacyId])))
+
+        guard !reminder.isDone && reminder.deletedAtMillis == nil else {
+            return
+        }
 
         let now = Date()
         guard let fireDate = effectiveFireDate(dueMillis: reminder.triggerAtMillis, leadMinutes: reminder.leadMinutes, now: now) else {
@@ -80,8 +94,8 @@ enum NotificationScheduler {
     }
 
     static func cancelReminder(_ reminder: CourseReminderEntity) {
-        let identifier = "ecut_reminder_\(reminder.createdAt)"
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+        let ids = Array(Set([reminderIdentifier(for: reminder), legacyReminderIdentifier(for: reminder)]))
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     static func clearPreClassNotifications() {
@@ -115,7 +129,7 @@ enum NotificationScheduler {
             let dayOfWeek = ScheduleAndExportUtils.todayDayIndex(now: targetDate) + 1
 
             let dayCourses = courses.filter {
-                !$0.isPracticeCourse && $0.day == dayOfWeek && $0.weeks.contains(weekStatus.week)
+                $0.deletedAtMillis == nil && !$0.isPracticeCourse && $0.day == dayOfWeek && $0.weeks.contains(weekStatus.week)
             }
 
             for course in dayCourses {

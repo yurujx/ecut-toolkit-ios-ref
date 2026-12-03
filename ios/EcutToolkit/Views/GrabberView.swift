@@ -13,7 +13,7 @@ struct GrabberView: View {
     @State private var showLogDrawer = false
 
     private var currentSemesterCourses: [CourseEntity] {
-        allCourses.filter { $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
+        allCourses.filter { $0.deletedAtMillis == nil && $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
     }
 
     private var filteredSelectableCourses: [SelectableCourseItem] {

@@ -7,7 +7,7 @@ struct ScheduleView: View {
     @Environment(EcutViewModel.self) private var viewModel
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \CourseEntity.day) private var courses: [CourseEntity]
-    @Query(sort: \CourseReminderEntity.triggerAtMillis) private var reminders: [CourseReminderEntity]
+    @Query(sort: \CourseReminderEntity.triggerAtMillis) private var rawReminders: [CourseReminderEntity]
 
     @State private var selectedCourse: CourseEntity?
     @State private var editingCourse: CourseEntity?
@@ -22,8 +22,12 @@ struct ScheduleView: View {
     @State private var showAppleCalendarSheet = false
     @State private var memoBox = TermScheduleMemoBox()
 
+    private var reminders: [CourseReminderEntity] {
+        rawReminders.filter { $0.deletedAtMillis == nil }
+    }
+
     private var termCourses: [CourseEntity] {
-        courses.filter { $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
+        courses.filter { $0.deletedAtMillis == nil && $0.year == viewModel.selectedYear && $0.term == viewModel.selectedTerm }
     }
 
     private var pendingReminders: [CourseReminderEntity] {
@@ -68,7 +72,7 @@ struct ScheduleView: View {
                     EmptySyncStateCard(
                         icon: "calendar",
                         title: "\(viewModel.selectedYear)-\(viewModel.selectedYear + 1) \(viewModel.selectedTerm == 1 ? "上" : "下")学期暂无课表",
-                        subtitle: "登录正方教务自动同步真实课表，也可点击右上角课表设置手动添加课程或导入本地 JSON 备份。",
+                        subtitle: "登录正方教务自动同步真实课表，也可点击右上角课表设置手动添加课程或导入本地 JSON / ICS 课程。",
                         buttonLabel: "登录教务并同步课表",
                         secondaryLabel: "手动添加课程",
                         onAction: { viewModel.syncSchedule() },
@@ -161,14 +165,28 @@ struct ScheduleView: View {
                 onDeleteSingleWeek: {
                     let targetWeek = viewModel.selectedWeek
                     let remaining = course.weeks.filter { $0 != targetWeek }
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                     if remaining.isEmpty {
                         let name = course.cleanName
-                        modelContext.delete(course)
+                        if course.isManual {
+                            course.deletedAtMillis = nowMs
+                            course.updatedAtMillis = nowMs
+                        } else {
+                            modelContext.delete(course)
+                        }
                         try? modelContext.save()
                         viewModel.showToast("已删除「\(name)」")
                     } else {
                         course.weeksCsv = remaining.map(String.init).joined(separator: ",")
+                        if remaining.count > 1 && remaining.allSatisfy({ $0 % 2 == 1 }) {
+                            course.weekType = "odd"
+                        } else if remaining.count > 1 && remaining.allSatisfy({ $0 % 2 == 0 }) {
+                            course.weekType = "even"
+                        } else {
+                            course.weekType = "all"
+                        }
                         course.originalWeeks = ScheduleAndExportUtils.formatWeeksSummary(remaining)
+                        course.updatedAtMillis = nowMs
                         try? modelContext.save()
                         viewModel.showToast("已仅删除第 \(targetWeek) 周的「\(course.cleanName)」")
                     }
@@ -177,7 +195,13 @@ struct ScheduleView: View {
                 },
                 onDeleteAll: {
                     let name = course.cleanName
-                    modelContext.delete(course)
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    if course.isManual {
+                        course.deletedAtMillis = nowMs
+                        course.updatedAtMillis = nowMs
+                    } else {
+                        modelContext.delete(course)
+                    }
                     try? modelContext.save()
                     viewModel.reschedulePreClassNotificationsIfNeeded()
                     viewModel.showToast("已删除「\(name)」本时段全部周次")
@@ -185,8 +209,14 @@ struct ScheduleView: View {
                 },
                 onDeleteAllMatchingCourses: {
                     let name = course.cleanName
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                     for s in siblings {
-                        modelContext.delete(s)
+                        if s.isManual {
+                            s.deletedAtMillis = nowMs
+                            s.updatedAtMillis = nowMs
+                        } else {
+                            modelContext.delete(s)
+                        }
                     }
                     try? modelContext.save()
                     viewModel.reschedulePreClassNotificationsIfNeeded()
@@ -344,6 +374,7 @@ struct ScheduleView: View {
     private func toggleReminderDone(id: PersistentIdentifier) {
         guard let rem = reminders.first(where: { $0.persistentModelID == id }) else { return }
         rem.isDone.toggle()
+        rem.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
         if rem.isDone {
             NotificationScheduler.cancelReminder(rem)
         } else {
@@ -2036,6 +2067,7 @@ private struct CourseDetailSheet: View {
                 HStack(alignment: .top, spacing: 10) {
                     Button {
                         rem.isDone.toggle()
+                        rem.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
                         if rem.isDone {
                             NotificationScheduler.cancelReminder(rem)
                         } else {
@@ -2360,6 +2392,7 @@ private struct ManualCourseSheet: View {
                         let suffix = weekType == "odd" ? "(单)" : (weekType == "even" ? "(双)" : "")
                         let origWeeks = "\(startWeek)-\(endWeek)周\(suffix)"
 
+                        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                         if let c = editingCourse {
                             c.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
                             c.teacher = teacher
@@ -2369,6 +2402,8 @@ private struct ManualCourseSheet: View {
                             c.weeksCsv = wksCsv
                             c.weekType = weekType
                             c.originalWeeks = origWeeks
+                            c.updatedAtMillis = nowMs
+                            c.deletedAtMillis = nil
                         } else {
                             modelContext.insert(CourseEntity(
                                 year: year, term: term,
@@ -2529,7 +2564,7 @@ private struct ScheduleSettingsSheet: View {
                     }
 
                     Button(action: onImportJSON) {
-                        Label("从本地 JSON 文件导入课程", systemImage: "doc.badge.plus")
+                        Label("导入本地 JSON / ICS 课程", systemImage: "doc.badge.plus")
                     }
                 }
             }
@@ -2925,9 +2960,13 @@ struct ExternalICSImportSheet: View {
 
                 Section {
                     Button {
-                        let count = viewModel.importExternalICSEventsToTimetable(package.events)
-                        if count > 0 {
-                            viewModel.showToast("已解析并导入 \(count) 条课程安排到 App 课表")
+                        let res = viewModel.importExternalICSEventsToTimetable(package.events)
+                        if res.added > 0 {
+                            let suffix = res.skipped > 0 ? "（跳过 \(res.skipped) 条重复）" : ""
+                            viewModel.showToast("已解析并导入 \(res.added) 条课程安排到 App 课表\(suffix)")
+                            dismiss()
+                        } else if res.skipped > 0 {
+                            viewModel.showToast("课表中已存在全部 \(res.skipped) 条课程，未重复导入")
                             dismiss()
                         } else {
                             statusError = "这些日程时间不在当前设定学期的第 1-\(max(viewModel.totalWeeks, 24)) 周范围内，请先核对课表设置中的开学周一日期（或展开下方选项导出至 Apple 日历）"
@@ -3220,13 +3259,20 @@ struct ExternalJSONImportSheet: View {
 
                 Section {
                     Button {
-                        let count = viewModel.commitExternalJSONImport(
+                        let res = viewModel.commitExternalJSONImport(
                             package,
                             targetYear: targetYear,
                             targetTerm: targetTerm,
                             replaceExisting: replaceExisting
                         )
-                        viewModel.showToast("已从 JSON 备份导入 \(count) 门课程")
+                        if res.added > 0 {
+                            let suffix = res.skipped > 0 ? "（跳过 \(res.skipped) 条重复）" : ""
+                            viewModel.showToast("已从 JSON 备份导入 \(res.added) 门课程\(suffix)")
+                        } else if res.skipped > 0 {
+                            viewModel.showToast("目标学期已存在全部 \(res.skipped) 门课程，未重复导入")
+                        } else {
+                            viewModel.showToast("未导入任何课程")
+                        }
                         dismiss()
                     } label: {
                         HStack {

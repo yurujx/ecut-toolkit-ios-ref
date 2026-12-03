@@ -306,10 +306,20 @@ enum ScheduleAndExportUtils {
             "PRODID:-//EcutToolkit//iOS Schedule//CN",
             "CALSCALE:GREGORIAN",
             "X-WR-CALNAME:东华理工课表 \(year)-\(year + 1) 第\(term)学期",
-            "X-WR-TIMEZONE:Asia/Shanghai"
+            "X-WR-TIMEZONE:Asia/Shanghai",
+            "BEGIN:VTIMEZONE",
+            "TZID:Asia/Shanghai",
+            "X-LIC-LOCATION:Asia/Shanghai",
+            "BEGIN:STANDARD",
+            "TZOFFSETFROM:+0800",
+            "TZOFFSETTO:+0800",
+            "TZNAME:CST",
+            "DTSTART:19700101T000000",
+            "END:STANDARD",
+            "END:VTIMEZONE"
         ]
 
-        for course in courses where !course.isPracticeCourse {
+        for course in courses where course.deletedAtMillis == nil && !course.isPracticeCourse {
             guard let day = course.day,
                   let minSec = course.sections.first,
                   let maxSec = course.sections.last,
@@ -358,7 +368,7 @@ enum ScheduleAndExportUtils {
     static func exportScheduleToCSV(courses: [CourseEntity], year: Int, term: Int) -> URL? {
         var rows = ["课程名称,教师,教室,星期,节次,周次,类型"]
         let dayNames = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-        for c in courses {
+        for c in courses where c.deletedAtMillis == nil {
             let dayStr = c.day.flatMap { (1...7).contains($0) ? dayNames[$0] : nil } ?? "实践"
             let secStr = c.sections.isEmpty ? "-" : "\(c.sections.first ?? 0)-\(c.sections.last ?? 0)节"
             let row = [c.cleanName, c.teacher, c.position, dayStr, secStr, c.originalWeeks, c.isManual ? "手动" : "教务"]
@@ -377,7 +387,8 @@ enum ScheduleAndExportUtils {
     }
 
     static func exportScheduleToJSON(courses: [CourseEntity], year: Int, term: Int) -> URL? {
-        let payload: [[String: Any]] = courses.map { c in
+        let activeCourses = courses.filter { $0.deletedAtMillis == nil }
+        let payload: [[String: Any]] = activeCourses.map { c in
             [
                 "name": c.name,
                 "teacher": c.teacher,
@@ -390,13 +401,16 @@ enum ScheduleAndExportUtils {
                 "weeksCsv": c.weeksCsv,
                 "weekType": c.weekType,
                 "originalWeeks": c.originalWeeks,
-                "isManual": c.isManual
+                "isManual": c.isManual,
+                "syncId": c.syncId,
+                "updatedAtMillis": c.updatedAtMillis
             ]
         }
         let wrapper: [String: Any] = [
             "format": "ecut_toolkit_schedule_v1",
             "year": year,
             "term": term,
+            "exportedAtMillis": Int64(Date().timeIntervalSince1970 * 1000),
             "courses": payload
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: wrapper, options: .prettyPrinted) else { return nil }
@@ -435,40 +449,107 @@ enum ScheduleAndExportUtils {
         }
     }
 
+    static func courseDedupeKey(for course: CourseEntity) -> String {
+        "\(normalizeCourseNameForMatch(course.name))|\(course.day ?? -1)|\(course.sectionsCsv)|\(course.weeksCsv)"
+    }
+
     static func parseImportedJSONCourses(data: Data, defaultYear: Int, defaultTerm: Int) -> [CourseEntity] {
         guard let parsed = try? JSONSerialization.jsonObject(with: data) else { return [] }
         let arr: [[String: Any]]
         let fileYear: Int
         let fileTerm: Int
+        var isKbList = false
         if let obj = parsed as? [String: Any] {
-            arr = (obj["courses"] as? [[String: Any]]) ?? (obj["kbList"] as? [[String: Any]]) ?? []
-            fileYear = (obj["year"] as? Int) ?? defaultYear
-            fileTerm = (obj["term"] as? Int) ?? defaultTerm
+            if let coursesArr = obj["courses"] as? [[String: Any]] {
+                arr = coursesArr
+                fileYear = (obj["year"] as? Int) ?? defaultYear
+                fileTerm = (obj["term"] as? Int) ?? defaultTerm
+            } else if let semArr = obj["semesters"] as? [[String: Any]] {
+                var pickedArr: [[String: Any]] = []
+                var pickedYear = (obj["year"] as? Int) ?? defaultYear
+                var pickedTerm = (obj["term"] as? Int) ?? defaultTerm
+                for semObj in semArr {
+                    guard let cArr = semObj["courses"] as? [[String: Any]], !cArr.isEmpty else { continue }
+                    let sy = (semObj["year"] as? Int) ?? pickedYear
+                    let st = (semObj["term"] as? Int) ?? pickedTerm
+                    if pickedArr.isEmpty || (sy == defaultYear && st == defaultTerm) {
+                        pickedArr = cArr
+                        pickedYear = sy
+                        pickedTerm = st
+                    }
+                }
+                arr = pickedArr
+                fileYear = pickedYear
+                fileTerm = pickedTerm
+            } else if let kbArr = (obj["kbList"] as? [[String: Any]]) ?? (obj["kb"] as? [[String: Any]]) {
+                arr = kbArr
+                fileYear = (obj["year"] as? Int) ?? defaultYear
+                fileTerm = (obj["term"] as? Int) ?? defaultTerm
+                isKbList = true
+            } else {
+                arr = []
+                fileYear = (obj["year"] as? Int) ?? defaultYear
+                fileTerm = (obj["term"] as? Int) ?? defaultTerm
+            }
         } else if let directArr = parsed as? [[String: Any]] {
             arr = directArr
-            fileYear = defaultYear
-            fileTerm = defaultTerm
+            fileYear = (directArr.first?["year"] as? Int) ?? defaultYear
+            fileTerm = (directArr.first?["term"] as? Int) ?? defaultTerm
         } else {
             return []
         }
 
+        func readIntListCsv(_ item: [String: Any], keys: [String]) -> [Int] {
+            for k in keys {
+                guard let val = item[k], !(val is NSNull) else { continue }
+                if let intArr = val as? [Int] {
+                    return Array(Set(intArr)).sorted()
+                }
+                if let anyArr = val as? [Any] {
+                    let parsed = anyArr.compactMap { Int(String(describing: $0).trimmingCharacters(in: .whitespaces)) }
+                    if !parsed.isEmpty { return Array(Set(parsed)).sorted() }
+                }
+                if let str = val as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if trimmed.contains("-") && !trimmed.contains("周") {
+                        let clean = trimmed.replacingOccurrences(of: "第", with: "").replacingOccurrences(of: "节", with: "")
+                        let sp = clean.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                        if sp.count == 2, sp[0] <= sp[1] { return Array(sp[0]...sp[1]) }
+                        if let first = sp.first { return [first] }
+                    } else if trimmed.allSatisfy({ $0.isNumber || $0 == "," || $0.isWhitespace }) {
+                        let parsed = trimmed.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                        if !parsed.isEmpty { return Array(Set(parsed)).sorted() }
+                    } else {
+                        let expanded = expandWeeksFromOriginalText(trimmed)
+                        let parsed = expanded.split(separator: ",").compactMap { Int($0) }
+                        if !parsed.isEmpty { return parsed }
+                    }
+                }
+            }
+            return []
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         return arr.compactMap { item in
-            let name = (item["name"] as? String ?? item["kcmc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let del = (item["deletedAtMillis"] as? NSNumber)?.int64Value, del > 0 {
+                return nil
+            }
+            let name = (item["name"] as? String ?? item["kcmc"] as? String ?? item["mc"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
             let dayVal: Int? = (item["day"] as? Int) ?? Int(String(describing: item["xqj"] ?? ""))
-            let secStr = (item["sectionsCsv"] as? String)
-                ?? (item["sections"] as? String)
-                ?? (item["jcs"] as? String)
-                ?? ""
+            let secList = readIntListCsv(item, keys: ["sectionsCsv", "sections", "jcs", "jcor"])
+            let secStr = secList.map(String.init).joined(separator: ",")
             let origWeeksStr = (item["originalWeeks"] as? String)
                 ?? (item["zcd"] as? String)
                 ?? "1-16周"
-            let weeksRaw = (item["weeksCsv"] as? String)
-                ?? (item["weeks"] as? String)
-                ?? ""
-            let effectiveWeeks = !weeksRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? weeksRaw
+            let weeksList = readIntListCsv(item, keys: ["weeksCsv", "weeks"])
+            let effectiveWeeks = !weeksList.isEmpty
+                ? weeksList.map(String.init).joined(separator: ",")
                 : expandWeeksFromOriginalText(origWeeksStr)
+            let syncIdRaw = (item["syncId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let updatedAt = (item["updatedAtMillis"] as? NSNumber)?.int64Value ?? 0
 
             return CourseEntity(
                 year: (item["year"] as? Int) ?? fileYear,
@@ -481,7 +562,10 @@ enum ScheduleAndExportUtils {
                 weeksCsv: effectiveWeeks,
                 weekType: item["weekType"] as? String ?? (origWeeksStr.contains("单") ? "odd" : (origWeeksStr.contains("双") ? "even" : "all")),
                 originalWeeks: origWeeksStr,
-                isManual: (item["isManual"] as? Bool) ?? true
+                isManual: (item["isManual"] as? Bool) ?? !isKbList,
+                syncId: syncIdRaw.isEmpty ? UUID().uuidString.lowercased() : syncIdRaw.lowercased(),
+                updatedAtMillis: updatedAt > 0 ? updatedAt : nowMs,
+                deletedAtMillis: nil
             )
         }
     }
@@ -517,6 +601,9 @@ enum ScheduleAndExportUtils {
         if let obj = parsed as? [String: Any] {
             fileYear = obj["year"] as? Int
             fileTerm = obj["term"] as? Int
+        } else if let arr = parsed as? [[String: Any]], let first = arr.first {
+            fileYear = first["year"] as? Int
+            fileTerm = first["term"] as? Int
         } else {
             fileYear = nil
             fileTerm = nil
@@ -530,8 +617,8 @@ enum ScheduleAndExportUtils {
         guard !courses.isEmpty else { return nil }
         return ExternalJSONImportPackage(
             fileName: url.lastPathComponent,
-            year: fileYear,
-            term: fileTerm,
+            year: fileYear ?? courses.first?.year,
+            term: fileTerm ?? courses.first?.term,
             courses: courses
         )
     }
@@ -1012,15 +1099,16 @@ extension ScheduleAndExportUtils {
     }
 
     static func normalizeCourseNameForMatch(_ name: String) -> String {
-        var s = name.replacingOccurrences(of: "[★○●◇◆]", with: "", options: .regularExpression)
+        var s = name.precomposedStringWithCanonicalMapping
+        s = s.replacingOccurrences(of: "[★○●◇◆☆□■△▲·•]", with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"[（(【\[][^）)】\]]*[）)】\]]"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"[\s\-_:：·•、,，]+"#, with: "", options: .regularExpression)
-        return s.lowercased()
+        s = s.replacingOccurrences(of: #"[\s\-_—–:：,，、.。/／\\]+"#, with: "", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     static func sanitizeLocationAndTeacher(rawLocation: String, rawTeacher: String) -> (location: String, teacher: String) {
-        let trimmedLoc = rawLocation.trimmingCharacters(in: .whitespacesAndNewlines)
-        var resolvedTeacher = rawTeacher.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLoc = rawLocation.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedTeacher = rawTeacher.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedLoc.isEmpty else { return ("", resolvedTeacher) }
 
         var loc = trimmedLoc
