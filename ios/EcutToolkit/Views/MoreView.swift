@@ -3,6 +3,7 @@ import SwiftUI
 struct MoreView: View {
     @Environment(EcutViewModel.self) private var viewModel
     @State private var showReminders = false
+    @State private var showCloudSync = false
     @State private var showLogoutDialog = false
 
     private var statusColor: Color {
@@ -215,6 +216,50 @@ struct MoreView: View {
                     }
                     .padding(14)
                     .ecutCard(cornerRadius: 15)
+
+                    // 4. E2EE Cloud Sync Card
+                    Button {
+                        showCloudSync = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill((viewModel.cloudSyncEnabled ? EcutTheme.proGreen : EcutTheme.brandPrimary).opacity(0.14))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: viewModel.cloudSyncEnabled ? "lock.icloud.fill" : "icloud")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(viewModel.cloudSyncEnabled ? EcutTheme.proGreen : EcutTheme.brandPrimary)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("跨端加密云同步")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(EcutTheme.textPrimary)
+                                    Text(viewModel.cloudSyncEnabled ? "已开启" : "未开启")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill((viewModel.cloudSyncEnabled ? EcutTheme.proGreen : EcutTheme.textTertiary).opacity(0.14)))
+                                        .foregroundStyle(viewModel.cloudSyncEnabled ? EcutTheme.proGreen : EcutTheme.textSecondary)
+                                }
+                                Text(viewModel.cloudSyncLastSuccessText.isEmpty ? "iOS / Android 端到端加密互通" : "上次同步：\(viewModel.cloudSyncLastSuccessText)")
+                                    .font(.caption2)
+                                    .foregroundStyle(viewModel.cloudSyncErrorText != nil ? EcutTheme.proRed : EcutTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if viewModel.isCloudSyncing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(EcutTheme.textTertiary)
+                            }
+                        }
+                        .padding(14)
+                        .ecutCard(cornerRadius: 15)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(12)
             }
@@ -223,6 +268,9 @@ struct MoreView: View {
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showReminders) {
                 RemindersSheet().environment(viewModel)
+            }
+            .sheet(isPresented: $showCloudSync) {
+                CloudSyncSheet().environment(viewModel)
             }
             .confirmationDialog("确认退出教务会话？", isPresented: $showLogoutDialog, titleVisibility: .visible) {
                 Button("仅退出网页会话（保留记住的密码）", role: .destructive) {

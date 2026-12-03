@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ecut-toolkit-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "sync.course.ysqgd.top",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ecut-toolkit-sync-db",
+      "database_id": "ab252207-af6f-4117-9075-99e98c7ff5af",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "coursedata"
+    }
+  ]
+}

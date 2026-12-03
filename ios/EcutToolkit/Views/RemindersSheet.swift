@@ -55,6 +55,7 @@ struct RemindersSheet: View {
                                         NotificationScheduler.scheduleReminder(item)
                                     }
                                     try? modelContext.save()
+                                    viewModel.markSyncDirty(.reminders)
                                 } label: {
                                     Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
                                         .font(.title3)
@@ -112,6 +113,7 @@ struct RemindersSheet: View {
                                 NotificationScheduler.cancelReminder(target)
                             }
                             try? modelContext.save()
+                            viewModel.markSyncDirty(.reminders)
                         }
                     }
                 }
@@ -260,6 +262,7 @@ struct ReminderEditorSheet: View {
                             editingReminder.updatedByDeviceId = DeviceIdentityStore.deviceId
                             NotificationScheduler.cancelReminder(editingReminder)
                             try? modelContext.save()
+                            viewModel.markSyncDirty(.reminders)
                             dismiss()
                         }
                     }
@@ -314,6 +317,7 @@ struct ReminderEditorSheet: View {
                                 if !rem.isDone {
                                     NotificationScheduler.scheduleReminder(rem)
                                 }
+                                viewModel.markSyncDirty(.reminders)
                             } else {
                                 let entity = CourseReminderEntity(
                                     courseName: cleanCourse,
@@ -325,6 +329,7 @@ struct ReminderEditorSheet: View {
                                 modelContext.insert(entity)
                                 try? modelContext.save()
                                 NotificationScheduler.scheduleReminder(entity)
+                                viewModel.markSyncDirty(.reminders)
                             }
                             if !granted {
                                 viewModel.showToast("系统通知权限未开启，请到 iOS 设置中允许通知")

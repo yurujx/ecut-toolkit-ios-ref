@@ -156,6 +156,7 @@ struct ScheduleView: View {
                 },
                 onColorChanged: {
                     colorOverrideVersion &+= 1
+                    viewModel.markSyncDirty(.prefs)
                 },
                 onEdit: {
                     selectedCourse = nil
@@ -194,6 +195,7 @@ struct ScheduleView: View {
                         viewModel.showToast("已仅删除第 \(targetWeek) 周的「\(course.cleanName)」")
                     }
                     viewModel.reschedulePreClassNotificationsIfNeeded()
+                    viewModel.markSyncDirty(course.isManual ? .manualCourses : .eduSnapshot)
                     selectedCourse = nil
                 },
                 onDeleteAll: {
@@ -208,6 +210,7 @@ struct ScheduleView: View {
                     }
                     try? modelContext.save()
                     viewModel.reschedulePreClassNotificationsIfNeeded()
+                    viewModel.markSyncDirty(course.isManual ? .manualCourses : .eduSnapshot)
                     viewModel.showToast("已删除「\(name)」本时段全部周次")
                     selectedCourse = nil
                 },
@@ -215,6 +218,8 @@ struct ScheduleView: View {
                     let name = course.cleanName
                     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                     let devId = DeviceIdentityStore.deviceId
+                    let hasManual = siblings.contains(where: \.isManual)
+                    let hasOfficial = siblings.contains(where: { !$0.isManual })
                     for s in siblings {
                         if s.isManual {
                             s.deletedAtMillis = nowMs
@@ -226,6 +231,8 @@ struct ScheduleView: View {
                     }
                     try? modelContext.save()
                     viewModel.reschedulePreClassNotificationsIfNeeded()
+                    if hasManual { viewModel.markSyncDirty(.manualCourses) }
+                    if hasOfficial { viewModel.markSyncDirty(.eduSnapshot) }
                     viewModel.showToast("已删除同名同师「\(name)」全部 \(siblings.count) 处排课")
                     selectedCourse = nil
                 },
@@ -288,6 +295,7 @@ struct ScheduleView: View {
                 editingCourse: editingCourse
             ) {
                 viewModel.reschedulePreClassNotificationsIfNeeded()
+                viewModel.markSyncDirty(.manualCourses)
             }
         }
         .sheet(isPresented: $showRemindersSheet) {
@@ -388,6 +396,7 @@ struct ScheduleView: View {
             NotificationScheduler.scheduleReminder(rem)
         }
         try? modelContext.save()
+        viewModel.markSyncDirty(.reminders)
     }
 
     private func scheduleControlStrip(prepared: PreparedTermSchedule) -> some View {
@@ -2082,6 +2091,7 @@ private struct CourseDetailSheet: View {
                             NotificationScheduler.scheduleReminder(rem)
                         }
                         try? modelContext.save()
+                        viewModel.markSyncDirty(.reminders)
                     } label: {
                         Image(systemName: rem.isDone ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 18))

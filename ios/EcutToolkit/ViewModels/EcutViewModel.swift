@@ -86,11 +86,25 @@ final class EcutViewModel {
     var incomingICSImport: ExternalICSImportPackage?
     var incomingJSONImport: ExternalJSONImportPackage?
 
+    // MARK: - E2EE Cloud Sync State
+    var cloudSyncEnabled: Bool = false
+    var cloudSyncEndpoint: String = SyncCredentialStore.defaultEndpointUrl
+    var cloudSyncSecret: String = ""
+    var cloudSyncVaultId: String = ""
+    var isCloudSyncing: Bool = false
+    var cloudSyncStatusText: String = "未启用"
+    var cloudSyncLastSuccessText: String = ""
+    var cloudSyncErrorText: String?
+
     // MARK: - Dependencies
     private let networkDetector = NetworkAutoDetector()
     private let credentialStore = SecureCredentialStore()
+    private let syncStore = SyncCredentialStore()
+    private let syncClient = SyncClient()
     let webEngine = JwglxtWebEngine()
     private var modelContext: ModelContext?
+    private var isApplyingRemoteSync = false
+    private var autoSyncTask: Task<Void, Never>?
     private var hasAutoSyncedCurrentLogin = false
     private var emptyRoomInitialized = false
     private var pendingStartupAutoLogin = false
@@ -165,6 +179,7 @@ final class EcutViewModel {
 
         bindWebEngineCallbacks()
         startNetworkMonitoring()
+        loadCloudSyncState()
     }
 
     private var didRunSyncMetadataBackfill = false
@@ -176,6 +191,11 @@ final class EcutViewModel {
             _ = EcutTheme.loadCourseColorOverrides()
             _ = DeviceIdentityStore.deviceId
             backfillSyncMetadataAndPurgeExpiredTombstones(context: context)
+            if cloudSyncEnabled && !cloudSyncSecret.isEmpty {
+                Task { [weak self] in
+                    await self?.syncCloudNow(silent: true)
+                }
+            }
         }
     }
 
@@ -363,6 +383,7 @@ final class EcutViewModel {
         let status = ScheduleAndExportUtils.getWeekStatus(firstMondayStr: formatted, totalWeeks: totalWeeks)
         selectedWeek = status.week
         reschedulePreClassNotificationsIfNeeded()
+        markSyncDirty(.prefs)
     }
 
     func updateTotalWeeks(_ weeks: Int) {
@@ -370,11 +391,13 @@ final class EcutViewModel {
         totalWeeks = clamped
         UserDefaults.standard.set(clamped, forKey: "ecut_total_weeks")
         if selectedWeek > clamped { selectedWeek = clamped }
+        markSyncDirty(.prefs)
     }
 
     func setShowWeekend(_ show: Bool) {
         showWeekend = show
         UserDefaults.standard.set(show, forKey: "ecut_show_weekend")
+        markSyncDirty(.prefs)
     }
 
     func setScheduleFontScale(_ scale: Double) {
@@ -501,6 +524,10 @@ final class EcutViewModel {
         }
         try? context.save()
         reschedulePreClassNotificationsIfNeeded()
+        if added > 0 || replaceExisting {
+            markSyncDirty(.manualCourses)
+            markSyncDirty(.eduSnapshot)
+        }
         return (added, skipped)
     }
 
@@ -585,6 +612,9 @@ final class EcutViewModel {
             }
             try? context.save()
             reschedulePreClassNotificationsIfNeeded()
+            if added > 0 {
+                markSyncDirty(.manualCourses)
+            }
         }
         return (added, skipped)
     }
@@ -607,6 +637,7 @@ final class EcutViewModel {
                 NotificationScheduler.clearPreClassNotifications()
                 showToast("已关闭课前自动提醒")
             }
+            markSyncDirty(.prefs)
         }
     }
 
@@ -614,6 +645,7 @@ final class EcutViewModel {
         preClassLeadMinutes = mins
         UserDefaults.standard.set(mins, forKey: "ecut_preclass_lead_mins")
         reschedulePreClassNotificationsIfNeeded()
+        markSyncDirty(.prefs)
     }
 
     func reschedulePreClassNotificationsIfNeeded() {
@@ -1546,6 +1578,9 @@ final class EcutViewModel {
             inserted += 1
         }
         try? context.save()
+        if inserted > 0 {
+            markSyncDirty(.eduSnapshot)
+        }
         return inserted
     }
 
@@ -1586,6 +1621,9 @@ final class EcutViewModel {
             inserted += 1
         }
         try? context.save()
+        if inserted > 0 {
+            markSyncDirty(.eduSnapshot)
+        }
         return inserted
     }
 
@@ -1627,6 +1665,710 @@ final class EcutViewModel {
         case "中等", "中": return 75
         case "及格", "合格": return 65
         default: return 0
+        }
+    }
+
+    // MARK: - Cloud Sync (E2EE)
+
+    private func loadCloudSyncState() {
+        cloudSyncEnabled = syncStore.isEnabled
+        cloudSyncEndpoint = syncStore.endpointUrl
+        cloudSyncSecret = syncStore.loadSecret()
+        cloudSyncVaultId = cloudSyncSecret.isEmpty ? "" : SyncCrypto.deriveVaultId(secret: cloudSyncSecret)
+        refreshCloudSyncStatusLabels()
+    }
+
+    private func refreshCloudSyncStatusLabels() {
+        let lastMs = syncStore.lastSyncMillis
+        if lastMs > 0 {
+            let dt = Date(timeIntervalSince1970: Double(lastMs) / 1000.0)
+            let fmt = DateFormatter()
+            fmt.dateFormat = "MM-dd HH:mm:ss"
+            cloudSyncLastSuccessText = fmt.string(from: dt)
+        } else {
+            cloudSyncLastSuccessText = ""
+        }
+        if !cloudSyncEnabled || cloudSyncSecret.isEmpty {
+            cloudSyncStatusText = "未启用"
+        } else if !syncStore.lastSyncStatusText.isEmpty {
+            cloudSyncStatusText = syncStore.lastSyncStatusText
+        } else {
+            cloudSyncStatusText = "已就绪"
+        }
+    }
+
+    func generateNewSyncSecret() -> String {
+        SyncCrypto.generateSyncSecret()
+    }
+
+    func enableCloudSync(secret: String, endpoint: String) {
+        let normalizedSecret = SyncCrypto.normalizeSecret(secret)
+        guard !normalizedSecret.isEmpty else {
+            showToast("请输入或生成同步密钥")
+            return
+        }
+        let prevSecret = syncStore.loadSecret()
+        if prevSecret != normalizedSecret {
+            syncStore.resetSyncCursors()
+        }
+        syncStore.saveSecret(normalizedSecret)
+        syncStore.endpointUrl = endpoint
+        syncStore.isEnabled = true
+
+        cloudSyncSecret = normalizedSecret
+        cloudSyncEndpoint = syncStore.endpointUrl
+        cloudSyncVaultId = SyncCrypto.deriveVaultId(secret: normalizedSecret)
+        cloudSyncEnabled = true
+        cloudSyncErrorText = nil
+        cloudSyncStatusText = "已连接，正在首次同步…"
+
+        Task { [weak self] in
+            await self?.syncCloudNow(silent: false)
+        }
+    }
+
+    func updateCloudSyncEndpoint(_ endpoint: String) {
+        syncStore.endpointUrl = endpoint
+        cloudSyncEndpoint = syncStore.endpointUrl
+        showToast("已更新同步服务器地址")
+    }
+
+    func disableCloudSync() {
+        autoSyncTask?.cancel()
+        syncStore.isEnabled = false
+        cloudSyncEnabled = false
+        cloudSyncErrorText = nil
+        cloudSyncStatusText = "已暂停（保留本地数据）"
+        showToast("已关闭云同步")
+    }
+
+    func deleteCloudVaultAndDisable() async {
+        let secret = SyncCrypto.normalizeSecret(cloudSyncSecret)
+        guard !secret.isEmpty else {
+            disableCloudSync()
+            return
+        }
+        isCloudSyncing = true
+        defer { isCloudSyncing = false }
+        do {
+            let vaultId = SyncCrypto.deriveVaultId(secret: secret)
+            let token = SyncCrypto.deriveAuthToken(secret: secret)
+            try await syncClient.deleteVault(endpoint: cloudSyncEndpoint, vaultId: vaultId, authToken: token)
+            syncStore.deleteSecret()
+            syncStore.resetSyncCursors()
+            syncStore.lastSyncMillis = 0
+            syncStore.lastSyncStatusText = ""
+            syncStore.isEnabled = false
+            cloudSyncSecret = ""
+            cloudSyncVaultId = ""
+            cloudSyncEnabled = false
+            cloudSyncErrorText = nil
+            refreshCloudSyncStatusLabels()
+            showToast("已清空云端保险库并断开同步")
+        } catch {
+            cloudSyncErrorText = error.localizedDescription
+            showToast("清空云端失败：\(error.localizedDescription)")
+        }
+    }
+
+    func markSyncDirty(_ scope: SyncScope) {
+        guard !isApplyingRemoteSync else { return }
+        syncStore.setScopeDirty(scope, dirty: true)
+        if scope == .prefs {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            UserDefaults.standard.set(Int(truncatingIfNeeded: nowMs), forKey: "ecut_prefs_updated_at_millis")
+        }
+        guard cloudSyncEnabled, !cloudSyncSecret.isEmpty else { return }
+        autoSyncTask?.cancel()
+        autoSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.syncCloudNow(silent: true)
+        }
+    }
+
+    func syncCloudNow(silent: Bool = false) async {
+        guard cloudSyncEnabled else { return }
+        let secret = SyncCrypto.normalizeSecret(cloudSyncSecret)
+        guard !secret.isEmpty, let context = modelContext else { return }
+        guard !isCloudSyncing else { return }
+
+        isCloudSyncing = true
+        cloudSyncErrorText = nil
+        cloudSyncStatusText = "正在同步…"
+        defer { isCloudSyncing = false }
+
+        let endpoint = syncStore.endpointUrl
+        let vaultId = SyncCrypto.deriveVaultId(secret: secret)
+        let authToken = SyncCrypto.deriveAuthToken(secret: secret)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        do {
+            let hasAnyDirty = SyncScope.allCases.contains { syncStore.isScopeDirty($0) }
+            let ifNoneMatchMeta: String? = (!hasAnyDirty && syncStore.globalRev > 0)
+                ? "\"\(syncStore.globalRev)\""
+                : nil
+
+            let metaResult = try await syncClient.fetchMeta(
+                endpoint: endpoint,
+                vaultId: vaultId,
+                authToken: authToken,
+                ifNoneMatch: ifNoneMatchMeta
+            )
+
+            switch metaResult {
+            case .notModified:
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                syncStore.lastSyncMillis = nowMs
+                syncStore.lastSyncStatusText = "已是最新"
+                refreshCloudSyncStatusLabels()
+                if !silent { showToast("云端已是最新") }
+                return
+
+            case .meta(let meta, _):
+                if let serverSalt = meta.kdfSalt, !serverSalt.isEmpty {
+                    syncStore.kdfSaltBase64 = serverSalt
+                } else if syncStore.kdfSaltBase64 == nil || syncStore.kdfSaltBase64?.isEmpty == true {
+                    syncStore.kdfSaltBase64 = SyncCrypto.generateRandomSaltBase64()
+                }
+                guard let activeSalt = syncStore.kdfSaltBase64, !activeSalt.isEmpty else {
+                    throw SyncCryptoError.invalidSalt
+                }
+
+                var remindersChanged = false
+                var coursesOrPrefsChanged = false
+
+                // 1. manual_courses
+                if try await syncManualCoursesScope(
+                    context: context, meta: meta, endpoint: endpoint,
+                    vaultId: vaultId, authToken: authToken, secret: secret,
+                    salt: activeSalt, encoder: encoder, decoder: decoder
+                ) {
+                    coursesOrPrefsChanged = true
+                }
+
+                // 2. reminders
+                if try await syncRemindersScope(
+                    context: context, meta: meta, endpoint: endpoint,
+                    vaultId: vaultId, authToken: authToken, secret: secret,
+                    salt: activeSalt, encoder: encoder, decoder: decoder
+                ) {
+                    remindersChanged = true
+                }
+
+                // 3. prefs
+                if try await syncPrefsScope(
+                    meta: meta, endpoint: endpoint,
+                    vaultId: vaultId, authToken: authToken, secret: secret,
+                    salt: activeSalt, encoder: encoder, decoder: decoder
+                ) {
+                    coursesOrPrefsChanged = true
+                }
+
+                // 4. edu_snapshot
+                if try await syncEduSnapshotScope(
+                    context: context, meta: meta, endpoint: endpoint,
+                    vaultId: vaultId, authToken: authToken, secret: secret,
+                    salt: activeSalt, encoder: encoder, decoder: decoder
+                ) {
+                    coursesOrPrefsChanged = true
+                }
+
+                // Refresh globalRev after sync
+                if case .meta(let refreshedMeta, _) = try await syncClient.fetchMeta(
+                    endpoint: endpoint, vaultId: vaultId, authToken: authToken
+                ) {
+                    syncStore.globalRev = refreshedMeta.globalRev
+                }
+
+                if coursesOrPrefsChanged || remindersChanged {
+                    reschedulePreClassNotificationsIfNeeded()
+                }
+
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                syncStore.lastSyncMillis = nowMs
+                syncStore.lastSyncStatusText = "同步成功"
+                refreshCloudSyncStatusLabels()
+                if !silent { showToast("云端加密同步完成") }
+            }
+        } catch {
+            cloudSyncErrorText = error.localizedDescription
+            syncStore.lastSyncStatusText = "同步失败"
+            cloudSyncStatusText = "同步失败"
+            if !silent {
+                showToast("同步失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func syncManualCoursesScope(
+        context: ModelContext,
+        meta: SyncMetaResponse,
+        endpoint: String,
+        vaultId: String,
+        authToken: String,
+        secret: String,
+        salt: String,
+        encoder: JSONEncoder,
+        decoder: JSONDecoder
+    ) async throws -> Bool {
+        let scope = SyncScope.manualCourses
+        let remoteRev = meta.scopes[scope.rawValue]?.rev ?? 0
+        let localRev = syncStore.scopeRev(scope)
+        let dirty = syncStore.isScopeDirty(scope)
+
+        let allCourses = (try? context.fetch(FetchDescriptor<CourseEntity>())) ?? []
+        let localManual = allCourses.filter { $0.isManual }
+        var localDTOs = localManual.map { SyncCourseDTO(from: $0) }
+        var appliedLocalChanges = false
+
+        var remoteDTOs: [SyncCourseDTO] = []
+        var activeRemoteRev = remoteRev
+        var activeSalt = salt
+
+        if remoteRev > localRev {
+            if case .envelope(let env, _) = try await syncClient.fetchScope(
+                endpoint: endpoint, vaultId: vaultId, authToken: authToken, scope: scope
+            ) {
+                activeSalt = env.salt
+                syncStore.kdfSaltBase64 = env.salt
+                let plain = try SyncCrypto.decrypt(envelope: env, secret: secret, vaultId: vaultId, scope: scope)
+                let decoded = try decoder.decode(SyncManualCoursesPayload.self, from: plain)
+                remoteDTOs = decoded.courses
+                let merged = SyncMerger.mergeCourses(local: localDTOs, remote: remoteDTOs)
+                if merged != localDTOs {
+                    applyMergedCourses(merged, isManual: true, context: context)
+                    localDTOs = merged
+                    appliedLocalChanges = true
+                }
+            }
+        }
+
+        let needsPush = dirty || (remoteRev == 0 && !localDTOs.isEmpty) || (remoteRev > 0 && localDTOs != remoteDTOs && !remoteDTOs.isEmpty)
+        if needsPush {
+            var attempt = 0
+            while attempt < 3 {
+                attempt += 1
+                let payloadData = try encoder.encode(SyncManualCoursesPayload(schemaVersion: scope.schemaVersion, courses: localDTOs))
+                let env = try SyncCrypto.encrypt(
+                    plaintext: payloadData, secret: secret, saltBase64: activeSalt,
+                    vaultId: vaultId, scope: scope, schemaVersion: scope.schemaVersion
+                )
+                switch try await syncClient.putScope(
+                    endpoint: endpoint, vaultId: vaultId, authToken: authToken,
+                    scope: scope, envelope: env, expectedRev: activeRemoteRev
+                ) {
+                case .ok(let putResp, _):
+                    syncStore.kdfSaltBase64 = putResp.salt
+                    syncStore.setScopeRev(scope, rev: putResp.rev)
+                    syncStore.setScopeDirty(scope, dirty: false)
+                    return appliedLocalChanges
+                case .conflict(let latestEnv):
+                    activeRemoteRev = latestEnv.currentRev ?? latestEnv.rev ?? activeRemoteRev
+                    activeSalt = latestEnv.salt
+                    syncStore.kdfSaltBase64 = latestEnv.salt
+                    let plain = try SyncCrypto.decrypt(envelope: latestEnv, secret: secret, vaultId: vaultId, scope: scope)
+                    let decoded = try decoder.decode(SyncManualCoursesPayload.self, from: plain)
+                    let merged = SyncMerger.mergeCourses(local: localDTOs, remote: decoded.courses)
+                    if merged != localDTOs {
+                        applyMergedCourses(merged, isManual: true, context: context)
+                        localDTOs = merged
+                        appliedLocalChanges = true
+                    }
+                }
+            }
+        } else {
+            syncStore.setScopeRev(scope, rev: remoteRev)
+            syncStore.setScopeDirty(scope, dirty: false)
+        }
+        return appliedLocalChanges
+    }
+
+    private func syncRemindersScope(
+        context: ModelContext,
+        meta: SyncMetaResponse,
+        endpoint: String,
+        vaultId: String,
+        authToken: String,
+        secret: String,
+        salt: String,
+        encoder: JSONEncoder,
+        decoder: JSONDecoder
+    ) async throws -> Bool {
+        let scope = SyncScope.reminders
+        let remoteRev = meta.scopes[scope.rawValue]?.rev ?? 0
+        let localRev = syncStore.scopeRev(scope)
+        let dirty = syncStore.isScopeDirty(scope)
+
+        let allReminders = (try? context.fetch(FetchDescriptor<CourseReminderEntity>())) ?? []
+        var localDTOs = allReminders.map { SyncReminderDTO(from: $0) }
+        var appliedLocalChanges = false
+
+        var remoteDTOs: [SyncReminderDTO] = []
+        var activeRemoteRev = remoteRev
+        var activeSalt = salt
+
+        if remoteRev > localRev {
+            if case .envelope(let env, _) = try await syncClient.fetchScope(
+                endpoint: endpoint, vaultId: vaultId, authToken: authToken, scope: scope
+            ) {
+                activeSalt = env.salt
+                syncStore.kdfSaltBase64 = env.salt
+                let plain = try SyncCrypto.decrypt(envelope: env, secret: secret, vaultId: vaultId, scope: scope)
+                let decoded = try decoder.decode(SyncRemindersPayload.self, from: plain)
+                remoteDTOs = decoded.reminders
+                let merged = SyncMerger.mergeReminders(local: localDTOs, remote: remoteDTOs)
+                if merged != localDTOs {
+                    applyMergedReminders(merged, context: context)
+                    localDTOs = merged
+                    appliedLocalChanges = true
+                }
+            }
+        }
+
+        let needsPush = dirty || (remoteRev == 0 && !localDTOs.isEmpty) || (remoteRev > 0 && localDTOs != remoteDTOs && !remoteDTOs.isEmpty)
+        if needsPush {
+            var attempt = 0
+            while attempt < 3 {
+                attempt += 1
+                let payloadData = try encoder.encode(SyncRemindersPayload(schemaVersion: scope.schemaVersion, reminders: localDTOs))
+                let env = try SyncCrypto.encrypt(
+                    plaintext: payloadData, secret: secret, saltBase64: activeSalt,
+                    vaultId: vaultId, scope: scope, schemaVersion: scope.schemaVersion
+                )
+                switch try await syncClient.putScope(
+                    endpoint: endpoint, vaultId: vaultId, authToken: authToken,
+                    scope: scope, envelope: env, expectedRev: activeRemoteRev
+                ) {
+                case .ok(let putResp, _):
+                    syncStore.kdfSaltBase64 = putResp.salt
+                    syncStore.setScopeRev(scope, rev: putResp.rev)
+                    syncStore.setScopeDirty(scope, dirty: false)
+                    return appliedLocalChanges
+                case .conflict(let latestEnv):
+                    activeRemoteRev = latestEnv.currentRev ?? latestEnv.rev ?? activeRemoteRev
+                    activeSalt = latestEnv.salt
+                    syncStore.kdfSaltBase64 = latestEnv.salt
+                    let plain = try SyncCrypto.decrypt(envelope: latestEnv, secret: secret, vaultId: vaultId, scope: scope)
+                    let decoded = try decoder.decode(SyncRemindersPayload.self, from: plain)
+                    let merged = SyncMerger.mergeReminders(local: localDTOs, remote: decoded.reminders)
+                    if merged != localDTOs {
+                        applyMergedReminders(merged, context: context)
+                        localDTOs = merged
+                        appliedLocalChanges = true
+                    }
+                }
+            }
+        } else {
+            syncStore.setScopeRev(scope, rev: remoteRev)
+            syncStore.setScopeDirty(scope, dirty: false)
+        }
+        return appliedLocalChanges
+    }
+
+    private func syncPrefsScope(
+        meta: SyncMetaResponse,
+        endpoint: String,
+        vaultId: String,
+        authToken: String,
+        secret: String,
+        salt: String,
+        encoder: JSONEncoder,
+        decoder: JSONDecoder
+    ) async throws -> Bool {
+        let scope = SyncScope.prefs
+        let remoteRev = meta.scopes[scope.rawValue]?.rev ?? 0
+        let localRev = syncStore.scopeRev(scope)
+        let dirty = syncStore.isScopeDirty(scope)
+
+        var localPrefs = buildLocalPrefsPayload()
+        var appliedLocalChanges = false
+        var remotePrefs: SyncPrefsPayload?
+        var activeRemoteRev = remoteRev
+        var activeSalt = salt
+
+        if remoteRev > localRev {
+            if case .envelope(let env, _) = try await syncClient.fetchScope(
+                endpoint: endpoint, vaultId: vaultId, authToken: authToken, scope: scope
+            ) {
+                activeSalt = env.salt
+                syncStore.kdfSaltBase64 = env.salt
+                let plain = try SyncCrypto.decrypt(envelope: env, secret: secret, vaultId: vaultId, scope: scope)
+                let decoded = try decoder.decode(SyncPrefsPayload.self, from: plain)
+                remotePrefs = decoded
+                let merged = SyncMerger.mergePrefs(local: localPrefs, remote: decoded)
+                if merged != localPrefs {
+                    applyMergedPrefs(merged)
+                    localPrefs = merged
+                    appliedLocalChanges = true
+                }
+            }
+        }
+
+        let needsPush = dirty || remoteRev == 0 || (remotePrefs != nil && localPrefs != remotePrefs!)
+        if needsPush {
+            var attempt = 0
+            while attempt < 3 {
+                attempt += 1
+                let payloadData = try encoder.encode(localPrefs)
+                let env = try SyncCrypto.encrypt(
+                    plaintext: payloadData, secret: secret, saltBase64: activeSalt,
+                    vaultId: vaultId, scope: scope, schemaVersion: scope.schemaVersion
+                )
+                switch try await syncClient.putScope(
+                    endpoint: endpoint, vaultId: vaultId, authToken: authToken,
+                    scope: scope, envelope: env, expectedRev: activeRemoteRev
+                ) {
+                case .ok(let putResp, _):
+                    syncStore.kdfSaltBase64 = putResp.salt
+                    syncStore.setScopeRev(scope, rev: putResp.rev)
+                    syncStore.setScopeDirty(scope, dirty: false)
+                    return appliedLocalChanges
+                case .conflict(let latestEnv):
+                    activeRemoteRev = latestEnv.currentRev ?? latestEnv.rev ?? activeRemoteRev
+                    activeSalt = latestEnv.salt
+                    syncStore.kdfSaltBase64 = latestEnv.salt
+                    let plain = try SyncCrypto.decrypt(envelope: latestEnv, secret: secret, vaultId: vaultId, scope: scope)
+                    let decoded = try decoder.decode(SyncPrefsPayload.self, from: plain)
+                    let merged = SyncMerger.mergePrefs(local: localPrefs, remote: decoded)
+                    if merged != localPrefs {
+                        applyMergedPrefs(merged)
+                        localPrefs = merged
+                        appliedLocalChanges = true
+                    }
+                }
+            }
+        } else {
+            syncStore.setScopeRev(scope, rev: remoteRev)
+            syncStore.setScopeDirty(scope, dirty: false)
+        }
+        return appliedLocalChanges
+    }
+
+    private func syncEduSnapshotScope(
+        context: ModelContext,
+        meta: SyncMetaResponse,
+        endpoint: String,
+        vaultId: String,
+        authToken: String,
+        secret: String,
+        salt: String,
+        encoder: JSONEncoder,
+        decoder: JSONDecoder
+    ) async throws -> Bool {
+        let scope = SyncScope.eduSnapshot
+        let remoteRev = meta.scopes[scope.rawValue]?.rev ?? 0
+        let localRev = syncStore.scopeRev(scope)
+        let dirty = syncStore.isScopeDirty(scope)
+
+        let allCourses = (try? context.fetch(FetchDescriptor<CourseEntity>())) ?? []
+        let officialCourses = allCourses.filter { !$0.isManual }.map { SyncCourseDTO(from: $0) }
+        let allGrades = (try? context.fetch(FetchDescriptor<GradeEntity>())) ?? []
+        let gradeDTOs = allGrades.map { SyncGradeDTO(from: $0) }
+
+        let maxCourseUpdated = officialCourses.map(\.updatedAtMillis).max() ?? 0
+        var localSnapshot = SyncEduSnapshotPayload(
+            schemaVersion: scope.schemaVersion,
+            updatedAtMillis: maxCourseUpdated,
+            updatedByDeviceId: DeviceIdentityStore.deviceId,
+            courses: officialCourses,
+            grades: gradeDTOs
+        )
+        var appliedLocalChanges = false
+        var remoteSnapshot: SyncEduSnapshotPayload?
+        var activeRemoteRev = remoteRev
+        var activeSalt = salt
+
+        if remoteRev > localRev {
+            if case .envelope(let env, _) = try await syncClient.fetchScope(
+                endpoint: endpoint, vaultId: vaultId, authToken: authToken, scope: scope
+            ) {
+                activeSalt = env.salt
+                syncStore.kdfSaltBase64 = env.salt
+                let plain = try SyncCrypto.decrypt(envelope: env, secret: secret, vaultId: vaultId, scope: scope)
+                let decoded = try decoder.decode(SyncEduSnapshotPayload.self, from: plain)
+                remoteSnapshot = decoded
+                let merged = SyncMerger.mergeEduSnapshot(local: localSnapshot, remote: decoded)
+                if merged != localSnapshot {
+                    applyMergedEduSnapshot(merged, context: context)
+                    localSnapshot = merged
+                    appliedLocalChanges = true
+                }
+            }
+        }
+
+        let hasLocalData = !localSnapshot.courses.isEmpty || !localSnapshot.grades.isEmpty
+        let needsPush = dirty || (remoteRev == 0 && hasLocalData) || (remoteSnapshot != nil && localSnapshot != remoteSnapshot!)
+        if needsPush {
+            var attempt = 0
+            while attempt < 3 {
+                attempt += 1
+                let payloadData = try encoder.encode(localSnapshot)
+                let env = try SyncCrypto.encrypt(
+                    plaintext: payloadData, secret: secret, saltBase64: activeSalt,
+                    vaultId: vaultId, scope: scope, schemaVersion: scope.schemaVersion
+                )
+                switch try await syncClient.putScope(
+                    endpoint: endpoint, vaultId: vaultId, authToken: authToken,
+                    scope: scope, envelope: env, expectedRev: activeRemoteRev
+                ) {
+                case .ok(let putResp, _):
+                    syncStore.kdfSaltBase64 = putResp.salt
+                    syncStore.setScopeRev(scope, rev: putResp.rev)
+                    syncStore.setScopeDirty(scope, dirty: false)
+                    return appliedLocalChanges
+                case .conflict(let latestEnv):
+                    activeRemoteRev = latestEnv.currentRev ?? latestEnv.rev ?? activeRemoteRev
+                    activeSalt = latestEnv.salt
+                    syncStore.kdfSaltBase64 = latestEnv.salt
+                    let plain = try SyncCrypto.decrypt(envelope: latestEnv, secret: secret, vaultId: vaultId, scope: scope)
+                    let decoded = try decoder.decode(SyncEduSnapshotPayload.self, from: plain)
+                    let merged = SyncMerger.mergeEduSnapshot(local: localSnapshot, remote: decoded)
+                    if merged != localSnapshot {
+                        applyMergedEduSnapshot(merged, context: context)
+                        localSnapshot = merged
+                        appliedLocalChanges = true
+                    }
+                }
+            }
+        } else {
+            syncStore.setScopeRev(scope, rev: remoteRev)
+            syncStore.setScopeDirty(scope, dirty: false)
+        }
+        return appliedLocalChanges
+    }
+
+    private func applyMergedCourses(_ merged: [SyncCourseDTO], isManual: Bool, context: ModelContext) {
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        let all = (try? context.fetch(FetchDescriptor<CourseEntity>())) ?? []
+        var bySyncId: [String: CourseEntity] = [:]
+        for c in all where c.isManual == isManual {
+            bySyncId[c.syncId.lowercased()] = c
+        }
+
+        for dto in merged {
+            let key = dto.syncId.lowercased()
+            if let existing = bySyncId[key] {
+                existing.year = dto.year
+                existing.term = dto.term
+                existing.name = dto.name
+                existing.teacher = dto.teacher
+                existing.position = dto.position
+                existing.day = dto.day
+                existing.sectionsCsv = dto.sectionsCsv
+                existing.weeksCsv = dto.weeksCsv
+                existing.weekType = dto.weekType
+                existing.originalWeeks = dto.originalWeeks
+                existing.isManual = dto.isManual
+                existing.updatedAtMillis = dto.updatedAtMillis
+                existing.deletedAtMillis = dto.deletedAtMillis
+                existing.updatedByDeviceId = dto.updatedByDeviceId
+            } else {
+                context.insert(dto.toEntity())
+            }
+        }
+        try? context.save()
+    }
+
+    private func applyMergedReminders(_ merged: [SyncReminderDTO], context: ModelContext) {
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        let all = (try? context.fetch(FetchDescriptor<CourseReminderEntity>())) ?? []
+        var bySyncId: [String: CourseReminderEntity] = [:]
+        for r in all {
+            bySyncId[r.syncId.lowercased()] = r
+        }
+
+        for dto in merged {
+            let key = dto.syncId.lowercased()
+            let entity: CourseReminderEntity
+            if let existing = bySyncId[key] {
+                existing.courseName = dto.courseName
+                existing.title = dto.title
+                existing.note = dto.note
+                existing.triggerAtMillis = dto.triggerAtMillis
+                existing.leadMinutes = dto.leadMinutes
+                existing.isDone = dto.isDone
+                existing.createdAt = dto.createdAt
+                existing.updatedAtMillis = dto.updatedAtMillis
+                existing.deletedAtMillis = dto.deletedAtMillis
+                existing.updatedByDeviceId = dto.updatedByDeviceId
+                entity = existing
+            } else {
+                entity = dto.toEntity()
+                context.insert(entity)
+            }
+            if entity.deletedAtMillis != nil || entity.isDone {
+                NotificationScheduler.cancelReminder(entity)
+            } else {
+                NotificationScheduler.scheduleReminder(entity)
+            }
+        }
+        try? context.save()
+    }
+
+    private func buildLocalPrefsPayload() -> SyncPrefsPayload {
+        let updatedMs = Int64(UserDefaults.standard.integer(forKey: "ecut_prefs_updated_at_millis"))
+        var mondays: [String: String] = [:]
+        for (k, v) in UserDefaults.standard.dictionaryRepresentation() {
+            if k.hasPrefix("ecut_first_monday_"), let s = v as? String, !s.isEmpty {
+                let semKey = String(k.dropFirst("ecut_first_monday_".count))
+                mondays[semKey] = s
+            }
+        }
+        return SyncPrefsPayload(
+            schemaVersion: SyncScope.prefs.schemaVersion,
+            updatedAtMillis: updatedMs,
+            updatedByDeviceId: DeviceIdentityStore.deviceId,
+            courseColorOverrides: EcutTheme.loadCourseColorOverrides(),
+            semesterFirstMondays: mondays,
+            totalWeeks: totalWeeks,
+            showWeekend: showWeekend,
+            preClassNotifyEnabled: preClassNotifyEnabled,
+            preClassLeadMinutes: preClassLeadMinutes
+        )
+    }
+
+    private func applyMergedPrefs(_ merged: SyncPrefsPayload) {
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        UserDefaults.standard.set(merged.courseColorOverrides, forKey: "ecut_course_color_overrides")
+        for (semKey, dateStr) in merged.semesterFirstMondays {
+            UserDefaults.standard.set(dateStr, forKey: "ecut_first_monday_\(semKey)")
+        }
+        let currentSemKey = "\(selectedYear)_\(selectedTerm)"
+        if let updatedMonday = merged.semesterFirstMondays[currentSemKey], !updatedMonday.isEmpty {
+            firstMondayDateStr = updatedMonday
+        }
+        totalWeeks = min(max(merged.totalWeeks, 10), 26)
+        UserDefaults.standard.set(totalWeeks, forKey: "ecut_total_weeks")
+        showWeekend = merged.showWeekend
+        UserDefaults.standard.set(showWeekend, forKey: "ecut_show_weekend")
+        preClassNotifyEnabled = merged.preClassNotifyEnabled
+        UserDefaults.standard.set(preClassNotifyEnabled, forKey: "ecut_preclass_notify")
+        preClassLeadMinutes = merged.preClassLeadMinutes
+        UserDefaults.standard.set(preClassLeadMinutes, forKey: "ecut_preclass_lead_mins")
+        UserDefaults.standard.set(Int(truncatingIfNeeded: merged.updatedAtMillis), forKey: "ecut_prefs_updated_at_millis")
+    }
+
+    private func applyMergedEduSnapshot(_ merged: SyncEduSnapshotPayload, context: ModelContext) {
+        applyMergedCourses(merged.courses, isManual: false, context: context)
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        if !merged.grades.isEmpty {
+            if let existingGrades = try? context.fetch(FetchDescriptor<GradeEntity>()) {
+                for g in existingGrades { context.delete(g) }
+            }
+            for dto in merged.grades {
+                context.insert(dto.toEntity())
+            }
+            try? context.save()
         }
     }
 }
