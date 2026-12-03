@@ -48,6 +48,7 @@ struct RemindersSheet: View {
                                 Button {
                                     item.isDone.toggle()
                                     item.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
+                                    item.updatedByDeviceId = DeviceIdentityStore.deviceId
                                     if item.isDone {
                                         NotificationScheduler.cancelReminder(item)
                                     } else {
@@ -107,6 +108,7 @@ struct RemindersSheet: View {
                                 let target = visible[idx]
                                 target.deletedAtMillis = nowMs
                                 target.updatedAtMillis = nowMs
+                                target.updatedByDeviceId = DeviceIdentityStore.deviceId
                                 NotificationScheduler.cancelReminder(target)
                             }
                             try? modelContext.save()
@@ -255,6 +257,7 @@ struct ReminderEditorSheet: View {
                             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                             editingReminder.deletedAtMillis = nowMs
                             editingReminder.updatedAtMillis = nowMs
+                            editingReminder.updatedByDeviceId = DeviceIdentityStore.deviceId
                             NotificationScheduler.cancelReminder(editingReminder)
                             try? modelContext.save()
                             dismiss()
@@ -306,6 +309,7 @@ struct ReminderEditorSheet: View {
                                 rem.leadMinutes = leadMinutes
                                 rem.updatedAtMillis = nowMs
                                 rem.deletedAtMillis = nil
+                                rem.updatedByDeviceId = DeviceIdentityStore.deviceId
                                 try? modelContext.save()
                                 if !rem.isDone {
                                     NotificationScheduler.scheduleReminder(rem)

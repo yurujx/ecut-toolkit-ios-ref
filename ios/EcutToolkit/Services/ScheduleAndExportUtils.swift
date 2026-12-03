@@ -403,7 +403,8 @@ enum ScheduleAndExportUtils {
                 "originalWeeks": c.originalWeeks,
                 "isManual": c.isManual,
                 "syncId": c.syncId,
-                "updatedAtMillis": c.updatedAtMillis
+                "updatedAtMillis": c.updatedAtMillis,
+                "updatedByDeviceId": c.updatedByDeviceId
             ]
         }
         let wrapper: [String: Any] = [
@@ -550,6 +551,7 @@ enum ScheduleAndExportUtils {
                 : expandWeeksFromOriginalText(origWeeksStr)
             let syncIdRaw = (item["syncId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let updatedAt = (item["updatedAtMillis"] as? NSNumber)?.int64Value ?? 0
+            let devIdRaw = (item["updatedByDeviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
             return CourseEntity(
                 year: (item["year"] as? Int) ?? fileYear,
@@ -565,7 +567,8 @@ enum ScheduleAndExportUtils {
                 isManual: (item["isManual"] as? Bool) ?? !isKbList,
                 syncId: syncIdRaw.isEmpty ? UUID().uuidString.lowercased() : syncIdRaw.lowercased(),
                 updatedAtMillis: updatedAt > 0 ? updatedAt : nowMs,
-                deletedAtMillis: nil
+                deletedAtMillis: nil,
+                updatedByDeviceId: devIdRaw.isEmpty ? DeviceIdentityStore.deviceId : devIdRaw.lowercased()
             )
         }
     }

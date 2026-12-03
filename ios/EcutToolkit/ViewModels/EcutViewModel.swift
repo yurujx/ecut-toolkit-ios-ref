@@ -182,6 +182,7 @@ final class EcutViewModel {
     private func backfillSyncMetadataAndPurgeExpiredTombstones(context: ModelContext) {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let expiryCutoff = nowMs - 60 * 86_400_000
+        let localDevId = DeviceIdentityStore.deviceId
         var changed = false
 
         if let courses = try? context.fetch(FetchDescriptor<CourseEntity>()) {
@@ -197,6 +198,10 @@ final class EcutViewModel {
                 }
                 if c.updatedAtMillis <= 0 {
                     c.updatedAtMillis = nowMs
+                    changed = true
+                }
+                if c.updatedByDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    c.updatedByDeviceId = localDevId
                     changed = true
                 }
             }
@@ -218,6 +223,10 @@ final class EcutViewModel {
                 }
                 if rem.updatedAtMillis <= 0 {
                     rem.updatedAtMillis = rem.createdAt > 0 ? rem.createdAt : nowMs
+                    changed = true
+                }
+                if rem.updatedByDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    rem.updatedByDeviceId = localDevId
                     changed = true
                 }
                 if remBackfilled && !rem.isDone && rem.deletedAtMillis == nil {
@@ -437,6 +446,7 @@ final class EcutViewModel {
                     if old.deletedAtMillis == nil {
                         old.deletedAtMillis = nowMs
                         old.updatedAtMillis = nowMs
+                        old.updatedByDeviceId = DeviceIdentityStore.deviceId
                     }
                 } else {
                     context.delete(old)
@@ -466,7 +476,8 @@ final class EcutViewModel {
                 isManual: c.isManual,
                 syncId: c.syncId,
                 updatedAtMillis: nowMs,
-                deletedAtMillis: nil
+                deletedAtMillis: nil,
+                updatedByDeviceId: c.updatedByDeviceId
             )
             if !replaceExisting {
                 let dKey = ScheduleAndExportUtils.courseDedupeKey(for: copy)

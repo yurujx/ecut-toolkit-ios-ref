@@ -166,11 +166,13 @@ struct ScheduleView: View {
                     let targetWeek = viewModel.selectedWeek
                     let remaining = course.weeks.filter { $0 != targetWeek }
                     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let devId = DeviceIdentityStore.deviceId
                     if remaining.isEmpty {
                         let name = course.cleanName
                         if course.isManual {
                             course.deletedAtMillis = nowMs
                             course.updatedAtMillis = nowMs
+                            course.updatedByDeviceId = devId
                         } else {
                             modelContext.delete(course)
                         }
@@ -187,6 +189,7 @@ struct ScheduleView: View {
                         }
                         course.originalWeeks = ScheduleAndExportUtils.formatWeeksSummary(remaining)
                         course.updatedAtMillis = nowMs
+                        course.updatedByDeviceId = devId
                         try? modelContext.save()
                         viewModel.showToast("已仅删除第 \(targetWeek) 周的「\(course.cleanName)」")
                     }
@@ -199,6 +202,7 @@ struct ScheduleView: View {
                     if course.isManual {
                         course.deletedAtMillis = nowMs
                         course.updatedAtMillis = nowMs
+                        course.updatedByDeviceId = DeviceIdentityStore.deviceId
                     } else {
                         modelContext.delete(course)
                     }
@@ -210,10 +214,12 @@ struct ScheduleView: View {
                 onDeleteAllMatchingCourses: {
                     let name = course.cleanName
                     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let devId = DeviceIdentityStore.deviceId
                     for s in siblings {
                         if s.isManual {
                             s.deletedAtMillis = nowMs
                             s.updatedAtMillis = nowMs
+                            s.updatedByDeviceId = devId
                         } else {
                             modelContext.delete(s)
                         }
@@ -375,6 +381,7 @@ struct ScheduleView: View {
         guard let rem = reminders.first(where: { $0.persistentModelID == id }) else { return }
         rem.isDone.toggle()
         rem.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
+        rem.updatedByDeviceId = DeviceIdentityStore.deviceId
         if rem.isDone {
             NotificationScheduler.cancelReminder(rem)
         } else {
@@ -2068,6 +2075,7 @@ private struct CourseDetailSheet: View {
                     Button {
                         rem.isDone.toggle()
                         rem.updatedAtMillis = Int64(Date().timeIntervalSince1970 * 1000)
+                        rem.updatedByDeviceId = DeviceIdentityStore.deviceId
                         if rem.isDone {
                             NotificationScheduler.cancelReminder(rem)
                         } else {
@@ -2404,6 +2412,7 @@ private struct ManualCourseSheet: View {
                             c.originalWeeks = origWeeks
                             c.updatedAtMillis = nowMs
                             c.deletedAtMillis = nil
+                            c.updatedByDeviceId = DeviceIdentityStore.deviceId
                         } else {
                             modelContext.insert(CourseEntity(
                                 year: year, term: term,

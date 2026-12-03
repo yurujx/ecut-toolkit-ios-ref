@@ -19,6 +19,7 @@ final class CourseEntity {
     var syncId: String = ""
     var updatedAtMillis: Int64 = 0
     var deletedAtMillis: Int64? = nil
+    var updatedByDeviceId: String = ""
 
     init(
         year: Int,
@@ -34,7 +35,8 @@ final class CourseEntity {
         isManual: Bool = false,
         syncId: String = UUID().uuidString.lowercased(),
         updatedAtMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
-        deletedAtMillis: Int64? = nil
+        deletedAtMillis: Int64? = nil,
+        updatedByDeviceId: String = DeviceIdentityStore.deviceId
     ) {
         self.year = year
         self.term = term
@@ -51,6 +53,8 @@ final class CourseEntity {
         self.syncId = cleanSync.isEmpty ? UUID().uuidString.lowercased() : cleanSync.lowercased()
         self.updatedAtMillis = updatedAtMillis > 0 ? updatedAtMillis : Int64(Date().timeIntervalSince1970 * 1000)
         self.deletedAtMillis = deletedAtMillis
+        let cleanDev = updatedByDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.updatedByDeviceId = cleanDev.isEmpty ? DeviceIdentityStore.deviceId : cleanDev.lowercased()
     }
 
     var sections: [Int] {
@@ -91,6 +95,7 @@ final class CourseReminderEntity {
     var syncId: String = ""
     var updatedAtMillis: Int64 = 0
     var deletedAtMillis: Int64? = nil
+    var updatedByDeviceId: String = ""
 
     init(
         courseName: String = "",
@@ -102,7 +107,8 @@ final class CourseReminderEntity {
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         syncId: String = UUID().uuidString.lowercased(),
         updatedAtMillis: Int64? = nil,
-        deletedAtMillis: Int64? = nil
+        deletedAtMillis: Int64? = nil,
+        updatedByDeviceId: String = DeviceIdentityStore.deviceId
     ) {
         self.courseName = courseName
         self.title = title
@@ -120,6 +126,8 @@ final class CourseReminderEntity {
             self.updatedAtMillis = fallbackMs
         }
         self.deletedAtMillis = deletedAtMillis
+        let cleanDev = updatedByDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.updatedByDeviceId = cleanDev.isEmpty ? DeviceIdentityStore.deviceId : cleanDev.lowercased()
     }
 }
 
